@@ -1,0 +1,124 @@
+name: Refresh public design availability
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: '7,22,37,52 * * * *'
+permissions:
+  contents: write
+concurrency:
+  group: pj-design-availability
+  cancel-in-progress: false
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install browser
+        run: |
+          python -m pip install 'playwright==1.51.1'
+          python -m playwright install --with-deps chromium
+      - name: Check public design galleries without signing in
+        shell: bash
+        run: |
+          python - <<'PY'
+          import json, re, time
+          from datetime import datetime, timezone
+          from pathlib import Path
+          from urllib.parse import urljoin, urlparse
+          from playwright.sync_api import sync_playwright
+
+          # Only read publicly visible gallery links and explicit status labels. Never log in.
+          source = 'https://princejohnny.com/coming-soon-artist-collections'
+          seeds = {'victorialomonaco', 'musoutattoo'}
+          pattern = re.compile(r'^/@([A-Za-z0-9_.-]+)/flash/(fli-[A-Za-z0-9_-]+)/?$')
+          gallery_pattern = re.compile(r'^/@([A-Za-z0-9_.-]+)/flash(?:/.*)?$')
+          path = Path('availability.json')
+          try:
+              previous = json.loads(path.read_text())
+          except (OSError, ValueError):
+              previous = {'version': 1, 'artists': {}, 'items': {}}
+          artists = dict(previous.get('artists', {}))
+          items = dict(previous.get('items', {}))
+          now = datetime.now(timezone.utc).isoformat()
+          successful = 0
+          with sync_playwright() as p:
+              browser = p.chromium.launch(headless=True)
+              context = browser.new_context(viewport={'width': 1280, 'height': 900})
+              page = context.new_page()
+              # Discover artist handles from the published collections page when it is enabled.
+              handles = seeds | set(artists)
+              try:
+                  page.goto(source, wait_until='domcontentloaded', timeout=30000)
+                  page.wait_for_selector('a[href*="venue.ink"]', timeout=12000)
+                  for url in page.locator('a[href*="venue.ink"]').evaluate_all('(links) => links.map(x => x.href)'):
+                      parsed = urlparse(url)
+                      if parsed.hostname == 'venue.ink':
+                          match = gallery_pattern.fullmatch(parsed.path)
+                          if match: handles.add(match.group(1))
+              except Exception:
+                  print('Collections page not accessible yet; using known artist galleries.')
+              for handle in sorted(handles):
+                  if not re.fullmatch(r'[A-Za-z0-9_.-]+', handle): continue
+                  try:
+                      page.goto('https://venue.ink/@' + handle + '/flash', wait_until='domcontentloaded', timeout=30000)
+                      page.wait_for_selector('a[href*="/flash/fli-"]', timeout=25000)
+                      # Allow dynamically rendered gallery cards to finish attaching.
+                      page.locator('a[href*="/flash/fli-"]').first.wait_for(state='visible', timeout=10000)
+                      rows = page.locator('a[href*="/flash/fli-"]').evaluate_all('links => links.map(a => ({href:a.href, text:a.innerText}))')
+                      seen = {}
+                      for row in rows:
+                          parsed = urlparse(row['href'])
+                          match = pattern.fullmatch(parsed.path)
+                          if parsed.hostname != 'venue.ink' or not match or match.group(1) != handle: continue
+                          words = {line.strip().casefold() for line in row['text'].splitlines()}
+                          if 'claimed' in words:
+                              value = 'claimed'
+                          elif 'non-repeatable' in words or 'repeatable' in words:
+                              value = 'available'
+                          else:
+                              continue
+                          key = handle + '/' + match.group(2)
+                          if key in seen and seen[key] != value:
+                              seen[key] = 'unknown'
+                          else:
+                              seen[key] = value
+                      verified = {key: status for key,status in seen.items() if status != 'unknown'}
+                      if not verified:
+                          raise RuntimeError('No explicit availability indicators found')
+                      for key, status in verified.items():
+                          items[key] = status
+                      prior = artists.get(handle, '')
+                      try:
+                          age = (datetime.now(timezone.utc) - datetime.fromisoformat(prior)).total_seconds()
+                      except (ValueError, TypeError):
+                          age = 99999
+                      if age >= 3600 or any(previous.get('items', {}).get(k) != v for k,v in verified.items()):
+                          artists[handle] = now
+                      successful += 1
+                      print(handle + ': ' + str(len(verified)) + ' designs verified, ' + str(list(verified.values()).count('claimed')) + ' claimed')
+                  except Exception as exc:
+                      print(handle + ': check failed; previous confirmed statuses retained (' + type(exc).__name__ + ')')
+              browser.close()
+          if successful == 0:
+              raise SystemExit('No public galleries could be verified; existing feed left unchanged.')
+          # The exact known examples are checked on every run as a sanity signal, never hard-coded as claimed.
+          print('Musou test design: ' + items.get('musoutattoo/fli-8xfdUFQOTAW', 'not detected'))
+          print('Victoria test design: ' + items.get('victorialomonaco/fli-8yNXbpO6vUe', 'not detected'))
+          output = {'version': 1, 'artists': artists, 'items': items}
+          path.write_text(json.dumps(output, sort_keys=True, indent=2) + '\n')
+          PY
+      - name: Publish public statuses if changed
+        run: |
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git add availability.json
+          if git diff --cached --quiet; then
+            echo 'No changes to publish.'
+          else
+            git commit -m 'Refresh public design availability'
+            git push
+          fi
