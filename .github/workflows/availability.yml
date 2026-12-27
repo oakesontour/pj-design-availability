@@ -19,7 +19,7 @@ jobs:
           python-version: "3.12"
       - name: Install browser
         run: |
-          python -m pip install 'playwright==1.51.1'
+          python -m pip install 'playwright==1.66.1'
           python -m playwright install --with-deps chromium
       - name: Check public design galleries without signing in
         shell: bash
